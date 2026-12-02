@@ -496,7 +496,10 @@ def main():
                 executable, model, selector, ROOT / ".oncue" / "chat.log", max_tokens=options.max_tokens,
             ) as server:
                 server.wait_ready()
-                print(run_request(server, options.prompt)["answer"])
+                reply = run_request(server, options.prompt)
+                speed = reply["decode_tokens_per_second"]
+                display_speed = f"{speed:.1f} tokens/s" if speed is not None else "unavailable"
+                print(f"{reply['answer']}\n\nGeneration speed {display_speed}")
         return 0
     except (RuntimeError, OSError, ValueError, http.client.HTTPException) as error:
         print(error, file=sys.stderr)
