@@ -31,6 +31,7 @@ PLAIN_PROMPT = (
 )
 CONTEXT = 8192
 MICROBATCH = 256
+DEFAULT_MAX_TOKENS = 2048
 GPU_OFFLOAD_LOG_GRACE_SECONDS = 3
 WORKLOADS = ("plain_chat", "recorded_web")
 
@@ -158,11 +159,12 @@ def exclusive_inference(root):
 
 
 class Server:
-    def __init__(self, executable, model, device, log_path):
+    def __init__(self, executable, model, device, log_path, *, max_tokens=DEFAULT_MAX_TOKENS):
         self.executable = executable
         self.model = model
         self.device = device
         self.log_path = log_path
+        self.max_tokens = max_tokens
         self.process = None
         self.key = secrets.token_hex(24)
         with socket.socket() as probe:
@@ -250,7 +252,8 @@ class Server:
         request = {
             "messages": messages, "stream": True, "stream_options": {"include_usage": True},
             "cache_prompt": reuse, "temperature": 0.1, "top_k": 50,
-            "repeat_penalty": 1.1, "seed": 42, "max_tokens": 512,
+            "repeat_penalty": 1.1, "seed": 42, "max_tokens": self.max_tokens,
+            "chat_template_kwargs": {"enable_thinking": bool(tools)},
         }
         if tools:
             request.update(tools=tools, tool_choice="auto", parallel_tool_calls=False)
@@ -296,9 +299,17 @@ def run_request(server, prompt, replay=None):
     for _ in range(3 if replay else 1):
         round_started = time.perf_counter()
         turn = server.complete(messages, replay.tools if replay else None, bool(rounds))
-        rounds.append(turn.measurements())
+        measurements = turn.measurements()
+        rounds.append(measurements)
         if turn.finish == "length":
-            raise OnCueError("The model exhausted its generation budget before finishing.")
+            generated = measurements["completion_tokens"]
+            if generated is None:
+                generated = measurements["decode_tokens"]
+            detail = f" after {generated} generated tokens" if generated is not None else ""
+            raise OnCueError(
+                f"Round {len(rounds)} reached a token limit{detail}. "
+                "Try a higher --max-tokens value or a shorter prompt."
+            )
         if not turn.calls:
             answer = turn.content.strip()
             if not answer:
@@ -339,14 +350,14 @@ def run_request(server, prompt, replay=None):
     raise OnCueError("The request did not finish.")
 
 
-def run_case(root, executable, model, device, workload, repetitions):
+def run_case(root, executable, model, device, workload, repetitions, *, max_tokens=DEFAULT_MAX_TOKENS):
     trials = []
     log_path = root / ".oncue" / f"{workload}.log"
     started = time.perf_counter()
     result = {"log": str(log_path), "trials": trials, "memory": {}}
     memory = None
     try:
-        with Server(executable, model, device, log_path) as server:
+        with Server(executable, model, device, log_path, max_tokens=max_tokens) as server:
             with MemoryMonitor(server.process.pid) as memory:
                 server.wait_ready()
                 result["startup_ms"] = (time.perf_counter() - started) * 1000
@@ -394,11 +405,14 @@ def save_json(path, result):
         temporary.unlink(missing_ok=True)
 
 
-def benchmark(root, executable, model, repetitions, output):
+def benchmark(root, executable, model, repetitions, output, *, max_tokens=DEFAULT_MAX_TOKENS):
     result = {
         "status": "blocked", "target": "AMD Radeon RX 6700 XT",
         "runtime_release": RUNTIME_TAG, "model_sha256": MODEL_SHA256,
-        "config": {"context": CONTEXT, "prefill_microbatch": MICROBATCH, "sequences": 1, "repetitions": repetitions},
+        "config": {
+            "context": CONTEXT, "prefill_microbatch": MICROBATCH, "sequences": 1,
+            "repetitions": repetitions, "max_tokens_per_round": max_tokens,
+        },
         "workloads": {},
     }
     try:
@@ -407,7 +421,9 @@ def benchmark(root, executable, model, repetitions, output):
         with exclusive_inference(root):
             verify_model(model)
             for workload in WORKLOADS:
-                result["workloads"][workload] = run_case(root, executable, model, device, workload, repetitions)
+                result["workloads"][workload] = run_case(
+                    root, executable, model, device, workload, repetitions, max_tokens=max_tokens,
+                )
         workloads = result["workloads"].values()
         if any(workload["status"] == "failed" for workload in workloads):
             result["status"] = "failed"
@@ -445,9 +461,16 @@ def main():
     bench = commands.add_parser("benchmark", help="Run both single-request workloads and save JSON.")
     bench.add_argument("--repetitions", type=int, default=3)
     bench.add_argument("--output", type=Path, default=ROOT / "benchmark-results.json")
+    for command in (chat, bench):
+        command.add_argument(
+            "--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
+            help=f"Maximum generated tokens per model round (default: {DEFAULT_MAX_TOKENS}).",
+        )
     options = parser.parse_args()
     if options.command == "benchmark" and options.repetitions < 1:
         bench.error("--repetitions must be positive")
+    if options.command in ("chat", "benchmark") and options.max_tokens < 1:
+        parser.error("--max-tokens must be positive")
     try:
         executable, model = default_assets(ROOT)
         if options.command == "prepare":
@@ -461,12 +484,17 @@ def main():
             print(f"Selected device: {selector} {name}")
             return 0 if model.is_file() else 1
         if options.command == "benchmark":
-            return benchmark(ROOT, executable, model, options.repetitions, options.output.resolve())
+            return benchmark(
+                ROOT, executable, model, options.repetitions, options.output.resolve(),
+                max_tokens=options.max_tokens,
+            )
         selector, _ = select_gpu(executable)
         if not model.is_file():
             raise OnCueError("The pinned LFM3 model is missing. Run oncue.py prepare.")
         with exclusive_inference(ROOT):
-            with Server(executable, model, selector, ROOT / ".oncue" / "chat.log") as server:
+            with Server(
+                executable, model, selector, ROOT / ".oncue" / "chat.log", max_tokens=options.max_tokens,
+            ) as server:
                 server.wait_ready()
                 print(run_request(server, options.prompt)["answer"])
         return 0

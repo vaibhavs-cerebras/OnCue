@@ -15,6 +15,8 @@ The doctor checks the runtime, model file, and device. Before the runtime is ins
 
 The harness holds one project-wide inference lock. Its private local server has one slot, selects the RX 6700 XT explicitly, and requests full GPU layer offload with dynamic batching disabled. The context is 8,192 tokens with a 256-token prefill microbatch. The live slot can reuse compatible prompt state across tool rounds. Extra prompt-cache storage and context checkpoints are disabled for this baseline.
 
+Plain chat starts directly with the answer. The recorded web workload enables model reasoning for tool use. Both commands allow up to 2,048 generated tokens per model round by default. Pass `--max-tokens` to change this limit. If a round stops at a token limit, OnCue reports it as incomplete.
+
 ## Plain chat benchmark
 
 A fixed prompt asks the model to explain lunar phases. A new model server starts for this workload. Each trial begins with prompt reuse disabled.

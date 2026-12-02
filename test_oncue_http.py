@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 import unittest
 
-from oncue import PLAIN_PROMPT, Server, run_request
+from oncue import DEFAULT_MAX_TOKENS, OnCueError, PLAIN_PROMPT, Server, run_request
 from oncue_replay import Replay
 
 
@@ -50,7 +50,7 @@ def tool_deltas(name, call_id, arguments):
 
 
 @contextmanager
-def loopback(*responses):
+def loopback(*responses, max_tokens=DEFAULT_MAX_TOKENS):
     pending = iter(responses)
     requests = []
 
@@ -80,7 +80,9 @@ def loopback(*responses):
         thread = threading.Thread(target=listener.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
         try:
-            client = Server(Path("unused.exe"), Path("unused.gguf"), "Vulkan0", Path("unused.log"))
+            client = Server(
+                Path("unused.exe"), Path("unused.gguf"), "Vulkan0", Path("unused.log"), max_tokens=max_tokens,
+            )
             client.port = listener.server_port
             yield client, requests
         finally:
@@ -106,6 +108,15 @@ class StreamIntegrationTests(unittest.TestCase):
         self.assertFalse(body["cache_prompt"])
         self.assertNotIn("tools", body)
         self.assertTrue(body["stream_options"]["include_usage"])
+        self.assertEqual(body["max_tokens"], 2048)
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_token_limited_reply_reports_generated_tokens(self):
+        packets = response([{"content": "The Moon reflects"}], "length", (8, 10), (64, 20))
+        with loopback(packets, max_tokens=64) as (client, requests):
+            with self.assertRaisesRegex(OnCueError, "Round 1 reached a token limit after 64 generated tokens"):
+                run_request(client, PLAIN_PROMPT)
+        self.assertEqual(requests[0][1]["max_tokens"], 64)
 
     def test_recorded_web_tool_rounds_over_http(self):
         search = response(tool_deltas("web_search", "call_search", {"query": "AMD Radeon RX 6700 XT"}),
@@ -126,6 +137,7 @@ class StreamIntegrationTests(unittest.TestCase):
         self.assertEqual([body["cache_prompt"] for _, body in requests], [False, True, True])
         self.assertTrue(all(not body["parallel_tool_calls"] for _, body in requests))
         self.assertTrue(all(body["tools"] == replay.tools for _, body in requests))
+        self.assertTrue(all(body["chat_template_kwargs"] == {"enable_thinking": True} for _, body in requests))
         messages = requests[-1][1]["messages"]
         self.assertEqual([message["role"] for message in messages],
                          ["user", "assistant", "tool", "assistant", "tool"])

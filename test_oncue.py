@@ -148,11 +148,14 @@ class HarnessTests(TestCase):
             with patch("oncue.select_gpu", return_value=("Vulkan0", "AMD Radeon RX 6700 XT")), \
                  patch("oncue.verify_model"), patch("oncue.run_case", return_value=result) as cases, \
                  patch("builtins.print"):
-                self.assertEqual(benchmark(root, root / "server.exe", root / "model.gguf", 1, output), 1)
+                code = benchmark(root, root / "server.exe", root / "model.gguf", 1, output, max_tokens=3072)
+                self.assertEqual(code, 1)
             report = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "partial")
+            self.assertEqual(report["config"]["max_tokens_per_round"], 3072)
             self.assertEqual(set(report["workloads"]), {"plain_chat", "recorded_web"})
             self.assertEqual(cases.call_count, 2)
+            self.assertEqual([call.kwargs["max_tokens"] for call in cases.call_args_list], [3072, 3072])
 
     def test_runtime_launch_failure_is_captured_per_workload(self):
         with TemporaryDirectory() as temporary, patch("oncue.Server", side_effect=OSError("launch failed")):
