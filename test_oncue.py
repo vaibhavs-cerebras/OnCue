@@ -1,3 +1,4 @@
+from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
@@ -6,7 +7,10 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from oncue import DeviceUnavailable, Turn, benchmark, exclusive_inference, run_case, run_request, select_gpu
+from oncue import (
+    DeviceUnavailable, OnCueError, Server, Turn, benchmark, exclusive_inference,
+    run_case, run_request, select_gpu,
+)
 from oncue_replay import Replay
 
 
@@ -31,6 +35,42 @@ def tool_turn(name, arguments):
 
 
 class HarnessTests(TestCase):
+    def test_server_launch_enables_offload_summary(self):
+        with TemporaryDirectory() as temporary, patch("oncue.subprocess.Popen") as launch:
+            root = Path(temporary)
+            server = Server(root / "server.exe", root / "model.gguf", "Vulkan0", root / "chat.log")
+            server.__enter__()
+        arguments = launch.call_args.args[0]
+        self.assertEqual(arguments[arguments.index("--log-verbosity") + 1], "4")
+
+    def test_ready_server_accepts_delayed_offload_summary(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server = Server(root / "server.exe", root / "model.gguf", "Vulkan0", root / "chat.log")
+            server.process = Mock()
+            server.process.poll.return_value = None
+            response = BytesIO(b'{"total_slots": 1}')
+            response.status = 200
+            connection = Mock()
+            connection.getresponse.return_value = response
+            server.connection = Mock(return_value=connection)
+
+            with patch.object(Path, "read_text", side_effect=[
+                "model loaded", "load_tensors: offloaded 25/25 layers to GPU",
+            ]) as read_log, patch("oncue.time.sleep"):
+                server.wait_ready()
+
+        self.assertEqual(read_log.call_count, 2)
+        connection.close.assert_called_once()
+
+    def test_server_rejects_partial_gpu_offload(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server = Server(root / "server.exe", root / "model.gguf", "Vulkan0", root / "chat.log")
+            server.log_path.write_text("load_tensors: offloaded 24/25 layers to GPU", encoding="utf-8")
+            with self.assertRaisesRegex(OnCueError, "24/25 layers offloaded to Vulkan0"):
+                server._confirm_gpu_offload(0)
+
     def test_assembles_native_tool_call_from_stream_fragments(self):
         turn = Turn()
         turn.add({"choices": [{"delta": {"reasoning_content": "Read first"}}]}, 2)

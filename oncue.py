@@ -31,6 +31,7 @@ PLAIN_PROMPT = (
 )
 CONTEXT = 8192
 MICROBATCH = 256
+GPU_OFFLOAD_LOG_GRACE_SECONDS = 3
 WORKLOADS = ("plain_chat", "recorded_web")
 
 
@@ -176,6 +177,8 @@ class Server:
             "--batch-size", str(MICROBATCH), "--ubatch-size", str(MICROBATCH),
             "--parallel", "1", "--no-cont-batching", "--cache-ram", "0",
             "--ctx-checkpoints", "0", "--jinja", "--no-ui", "--sse-ping-interval", "-1",
+            # Build b12774 emits the layer offload summary at verbosity 4.
+            "--log-verbosity", "4",
         ]
         self.log_path.parent.mkdir(exist_ok=True)
         environment = {name: value for name, value in os.environ.items() if not name.upper().startswith("LLAMA_ARG_")}
@@ -202,6 +205,25 @@ class Server:
     def headers(self):
         return {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"}
 
+    def _confirm_gpu_offload(self, deadline):
+        while True:
+            log = self.log_path.read_text(encoding="utf-8", errors="replace")
+            match = OFFLOADED.search(log)
+            if match:
+                loaded, total = map(int, match.groups())
+                if loaded > 0 and loaded == total:
+                    return
+                raise OnCueError(
+                    f"llama-server reported {loaded}/{total} layers offloaded to {self.device}. "
+                    f"OnCue requires full layer offload. See {self.log_path}."
+                )
+            if time.monotonic() >= deadline or self.process.poll() is not None:
+                raise OnCueError(
+                    f"llama-server was ready, but its GPU layer offload summary was missing. "
+                    f"See {self.log_path}."
+                )
+            time.sleep(0.1)
+
     def wait_ready(self):
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline and self.process.poll() is None:
@@ -213,10 +235,8 @@ class Server:
                     props = json.load(response)
                     if props.get("total_slots") != 1:
                         raise OnCueError("The inference server did not confirm exactly one slot.")
-                    log = self.log_path.read_text(encoding="utf-8", errors="replace")
-                    match = OFFLOADED.search(log)
-                    if not match or int(match[1]) == 0 or match[1] != match[2]:
-                        raise OnCueError(f"Full GPU layer offload was not confirmed. See {self.log_path}.")
+                    log_deadline = min(deadline, time.monotonic() + GPU_OFFLOAD_LOG_GRACE_SECONDS)
+                    self._confirm_gpu_offload(log_deadline)
                     return
             except (OSError, http.client.HTTPException):
                 pass
