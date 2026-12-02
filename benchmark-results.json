@@ -1,0 +1,14 @@
+{
+  "status": "blocked",
+  "target": "AMD Radeon RX 6700 XT",
+  "runtime_release": "b12774",
+  "model_sha256": "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452",
+  "config": {
+    "context": 8192,
+    "prefill_microbatch": 256,
+    "sequences": 1,
+    "repetitions": 3
+  },
+  "workloads": {},
+  "reason": "RX 6700 XT is absent from Vulkan. Visible: Intel(R) UHD Graphics."
+}
